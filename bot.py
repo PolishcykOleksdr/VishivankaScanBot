@@ -1,8 +1,9 @@
-"""A dependency-free Telegram demo bot for the "Код Зерна" prototype."""
+"""Telegram bot for the "Код Зерна" prototype."""
 
 from __future__ import annotations
 
 import json
+import io
 import os
 import random
 import struct
@@ -10,13 +11,42 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from urllib.parse import quote
+
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 
 API_ROOT = "https://api.telegram.org/bot{}"
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 HELP_TEXT = (
-    "Надішли фото качана Вишиванки — я покажу, як із нього може прорости орнамент.\n\n"
-    "Для кожного фото я створю окремий випадковий візерунок — фото не аналізується."
+    "Привіт! Надішли фото качана, і я створю орнамент."
+)
+HOW_IT_WORKS_TEXT = (
+    "Візерунок складається випадково, а його палітра підбирається за кольорами фото.\n\n"
+    "Після орнаменту я покажу коротке передбачення для настрою."
+)
+BUTTON_NEW_PHOTO = "📷 Нове фото"
+BUTTON_PREDICTION = "🔮 Передбачення"
+BUTTON_HELP = "ℹ️ Як це працює"
+MAIN_KEYBOARD = {
+    "keyboard": [
+        [{"text": BUTTON_NEW_PHOTO}, {"text": BUTTON_PREDICTION}],
+        [{"text": BUTTON_HELP}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+CHATS_WITH_ORNAMENT = set()
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_IMAGE_PIXELS = 30_000_000
+SUPPORTED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+FORTUNES = (
+    "Незабаром на тебе чекає приємна зустріч.",
+    "Скоро помітиш гарну нагоду для чогось нового.",
+    "Цього тижня знайдеться привід для усмішки.",
+    "Добра новина може прийти звідти, звідки не чекаєш.",
+    "Твоя цікавість приведе до цікавої ідеї.",
+    "Попереду день, який запам’ятається чимось хорошим.",
 )
 COLOR_SCHEMES = [
     {"background": (247, 242, 230), "green": (48, 77, 57), "red": (165, 65, 52), "gold": (198, 151, 58), "blue": (66, 105, 119)},
@@ -51,11 +81,107 @@ def _png_chunk(kind: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
 
-def make_ornament_png() -> bytes:
+class PhotoInputError(Exception):
+    """A photo could not be used by the prototype."""
+
+
+class PhotoTooLargeError(PhotoInputError):
+    pass
+
+
+class UnsupportedImageError(PhotoInputError):
+    pass
+
+
+def download_photo(token: str, message: dict) -> bytes:
+    photo_sizes = message.get("photo") or []
+    document = message.get("document")
+    if photo_sizes:
+        file_info = photo_sizes[-1]
+    elif document:
+        filename = (document.get("file_name") or "").lower()
+        mime_type = (document.get("mime_type") or "").lower()
+        if not mime_type.startswith("image/") and not filename.endswith((".jpg", ".jpeg", ".png", ".webp")):
+            raise UnsupportedImageError
+        file_info = document
+    else:
+        raise UnsupportedImageError
+
+    if file_info.get("file_size", 0) > MAX_IMAGE_BYTES:
+        raise PhotoTooLargeError
+    file_data = api_call(token, "getFile", {"file_id": file_info["file_id"]})
+    file_path = file_data.get("file_path")
+    if not file_path:
+        raise UnsupportedImageError
+    file_url = f"https://api.telegram.org/file/bot{token}/{quote(file_path, safe='/')}"
+    request = urllib.request.Request(file_url)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        image_data = response.read(MAX_IMAGE_BYTES + 1)
+    if len(image_data) > MAX_IMAGE_BYTES:
+        raise PhotoTooLargeError
+    return image_data
+
+
+def extract_photo_colors(image_data: bytes) -> list[tuple[int, int, int]]:
+    try:
+        with Image.open(io.BytesIO(image_data)) as source:
+            if source.format not in SUPPORTED_IMAGE_FORMATS:
+                raise UnsupportedImageError
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise PhotoTooLargeError
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            width, height = image.size
+            left, top = int(width * 0.12), int(height * 0.12)
+            right, bottom = max(left + 1, int(width * 0.88)), max(top + 1, int(height * 0.88))
+            crop = image.crop((left, top, right, bottom))
+            crop.thumbnail((64, 64))
+            quantized = crop.quantize(colors=8, method=Image.Quantize.MEDIANCUT)
+            counts = quantized.getcolors(maxcolors=64 * 64) or []
+            color_table = quantized.getpalette() or []
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as error:
+        raise UnsupportedImageError from error
+
+    colors: list[tuple[int, int, int]] = []
+    for _, index in sorted(counts, reverse=True):
+        start = index * 3
+        if start + 2 >= len(color_table):
+            continue
+        color = tuple(color_table[start : start + 3])
+        brightness = sum(color) / 3
+        if brightness > 238 or color in colors:
+            continue
+        colors.append(color)
+        if len(colors) == 4:
+            break
+
+    if not colors:
+        colors = [(145, 85, 58)]
+    original_colors = colors[:]
+    shade_factors = (0.58, 0.76, 1.18, 1.38)
+    factor_index = 0
+    while len(colors) < 4:
+        base = original_colors[(len(colors) - len(original_colors)) % len(original_colors)]
+        factor = shade_factors[factor_index % len(shade_factors)]
+        factor_index += 1
+        if factor < 1:
+            variant = tuple(round(channel * factor) for channel in base)
+        else:
+            amount = (factor - 1) / 0.5
+            variant = tuple(round(channel + (255 - channel) * amount) for channel in base)
+        if variant not in colors:
+            colors.append(variant)
+        elif factor_index > 12:
+            colors.append((48 + factor_index * 11 % 150, 70 + factor_index * 17 % 140, 60 + factor_index * 23 % 160))
+    return colors
+
+
+def make_ornament_png(photo_colors: list[tuple[int, int, int]]) -> bytes:
     """Draw a random symmetric, stitch-like ornament as PNG using stdlib only."""
     rng = random.SystemRandom()
-    palette = rng.choice(COLOR_SCHEMES)
-    width, height = 504, 672
+    palette = dict(rng.choice(COLOR_SCHEMES))
+    for name, color in zip(("green", "red", "gold", "blue"), photo_colors):
+        palette[name] = color
+    width = height = 600
     pixels = bytearray(bytes(palette["background"]) * (width * height))
 
     def rect(x: int, y: int, w: int, h: int, color: tuple[int, int, int]) -> None:
@@ -74,7 +200,7 @@ def make_ornament_png() -> bytes:
     rect(30, height - 35, width - 60, 5, border_color)
     rect(30, 30, 5, height - 60, border_color)
     rect(width - 35, 30, 5, height - 60, border_color)
-    cell, cols, rows = 16, 25, 37
+    cell, cols, rows = 18, 21, 21
     left, top = (width - cols * cell) // 2, (height - rows * cell) // 2
     grid: dict[tuple[int, int], str] = {}
 
@@ -83,8 +209,8 @@ def make_ornament_png() -> bytes:
             grid[(min(x, cols - 1 - x), y)] = color
 
     # Repeating diamond flowers above and below the central tree.
-    flower_radius = rng.choice((3, 4, 5))
-    flower_centers = (rng.randint(5, 8), rng.randint(28, 32))
+    flower_radius = rng.choice((2, 3))
+    flower_centers = (rng.randint(3, 5), rng.randint(15, 17))
     for cy in flower_centers:
         for dy in range(-flower_radius, flower_radius + 1):
             span = flower_radius - abs(dy)
@@ -99,14 +225,14 @@ def make_ornament_png() -> bytes:
     center = cols // 2
     motif = rng.choice(("tree", "diamond", "cross", "zigzag"))
     if motif == "tree":
-        tree_top = rng.randint(11, 14)
-        tree_bottom = rng.randint(25, 28)
+        tree_top = rng.randint(6, 8)
+        tree_bottom = rng.randint(15, 18)
         for y in range(tree_top, tree_bottom):
             put(center, y, rng.choice(("green", "green", "gold")))
-            if y >= 19:
+            if y >= 12:
                 put(center - 1, y, rng.choice(("gold", "green")))
-        branch_levels = (tree_top + 2, tree_top + 5, tree_top + 8, tree_top + 11)
-        branch_spreads = sorted((3, rng.randint(4, 6), rng.randint(7, 9), rng.randint(9, 11)))
+        branch_levels = (tree_top + 2, tree_top + 4, tree_top + 6, tree_top + 8)
+        branch_spreads = sorted((2, rng.randint(3, 5), rng.randint(6, 8), rng.randint(8, 9)))
         for branch_y, spread in zip(branch_levels, branch_spreads):
             for offset in range(spread + 1):
                 branch_color = rng.choice(("green", "green", "red", "blue"))
@@ -115,32 +241,32 @@ def make_ornament_png() -> bytes:
                 if offset % 2 == 0:
                     put(center - offset, branch_y - offset // 2 - 1, "gold")
                     put(center + offset, branch_y - offset // 2 - 1, "gold")
-        for y in range(tree_top, tree_bottom, rng.choice((3, 4))):
+        for y in range(tree_top, tree_bottom, rng.choice((2, 3))):
             put(center, y, rng.choice(("red", "gold", "blue")))
     elif motif == "diamond":
-        peak = rng.randint(17, 20)
-        radius = rng.randint(7, 10)
+        peak = rng.randint(9, 11)
+        radius = rng.randint(5, 7)
         for y in range(peak - radius, peak + radius + 1):
             span = radius - abs(peak - y)
             for offset in range(span + 1):
                 color = "red" if (offset + y) % 3 == 0 else rng.choice(("green", "gold", "blue"))
                 put(center - offset, y, color)
                 put(center + offset, y, color)
-        for y in range(12, 26, 4):
+        for y in range(6, 18, 3):
             put(center, y, "gold")
     elif motif == "cross":
-        arm_row = rng.randint(17, 21)
-        arm_width = rng.randint(5, 9)
-        for y in range(11, 28):
+        arm_row = rng.randint(9, 12)
+        arm_width = rng.randint(4, 7)
+        for y in range(5, 18):
             put(center, y, rng.choice(("green", "gold", "green")))
         for offset in range(-arm_width, arm_width + 1):
             put(center + offset, arm_row, "red" if offset % 2 else "gold")
             if abs(offset) > 2:
                 put(center + offset, arm_row - 1, "green")
-        for y in (arm_row - 5, arm_row + 5):
+        for y in (arm_row - 3, arm_row + 3):
             put(center, y, "blue")
     else:
-        for y in range(12, 27, 3):
+        for y in range(6, 18, 2):
             direction = 1 if (y // 3) % 2 else -1
             for x in range(1, center + 1):
                 offset = (x * direction) % 5
@@ -150,14 +276,14 @@ def make_ornament_png() -> bytes:
                     put(center + x, y + offset - 1, zigzag_color)
 
     # Add a few mirrored seed stitches so no two layouts look quite alike.
-    for y in range(10, 28):
+    for y in range(5, 18):
         for x in range(1, center - 4):
             if rng.random() < 0.13:
                 put(x, y, rng.choice(("green", "red", "gold", "blue")))
 
     # A small stitched wave joins the motifs.
-    wave_row = rng.randint(9, 12)
-    wave_height = rng.choice((1, 2, 3))
+    wave_row = rng.randint(5, 7)
+    wave_height = rng.choice((1, 2))
     for x in range(cols // 2 + 1):
         y = wave_row + round(wave_height * (1 if x % 4 < 2 else -1))
         put(x, y, "blue")
@@ -189,6 +315,8 @@ def api_call(token: str, method: str, data: dict | None = None, photo: bytes | N
         boundary = "----KodZernaPrototypeBoundary"
         fields = []
         for key, value in (data or {}).items():
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
             fields.append(
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n".encode()
             )
@@ -220,11 +348,87 @@ def handle_update(token: str, update: dict) -> None:
     text = (message.get("text") or "").strip()
 
     if text.startswith("/start") or text.startswith("/help"):
-        api_call(token, "sendMessage", {"chat_id": chat_id, "text": HELP_TEXT})
+        api_call(
+            token,
+            "sendMessage",
+            {"chat_id": chat_id, "text": HELP_TEXT, "reply_markup": MAIN_KEYBOARD},
+        )
         return
 
-    if message.get("photo"):
-        api_call(token, "sendMessage", {"chat_id": chat_id, "text": "Фото отримано! Створюю візерунок…"})
+    if text == BUTTON_HELP:
+        api_call(
+            token,
+            "sendMessage",
+            {"chat_id": chat_id, "text": HOW_IT_WORKS_TEXT, "reply_markup": MAIN_KEYBOARD},
+        )
+        return
+
+    if text == BUTTON_PREDICTION:
+        if chat_id not in CHATS_WITH_ORNAMENT:
+            prediction_text = "Спочатку надішли фото, щоб отримати орнамент і передбачення."
+        else:
+            prediction_text = f"Передбачення для настрою: {random.choice(FORTUNES)}"
+        api_call(
+            token,
+            "sendMessage",
+            {"chat_id": chat_id, "text": prediction_text, "reply_markup": MAIN_KEYBOARD},
+        )
+        return
+
+    if text == BUTTON_NEW_PHOTO:
+        api_call(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Прикріпи фото качана до повідомлення, і я зроблю орнамент.",
+                "reply_markup": MAIN_KEYBOARD,
+            },
+        )
+        return
+
+    if any(message.get(kind) for kind in ("video", "animation", "audio", "voice", "video_note", "sticker")):
+        api_call(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Цей формат не підходить. Надішли фото у форматі JPG, PNG або WEBP.",
+                "reply_markup": MAIN_KEYBOARD,
+            },
+        )
+        return
+
+    if message.get("photo") or message.get("document"):
+        try:
+            image_data = download_photo(token, message)
+            photo_colors = extract_photo_colors(image_data)
+        except PhotoTooLargeError:
+            error_text = "Фото завелике. Надішли зображення розміром до 15 МБ."
+        except UnsupportedImageError:
+            error_text = "Не вдалося прочитати це зображення. Надішли фото у форматі JPG, PNG або WEBP."
+        except (urllib.error.URLError, TimeoutError, RuntimeError):
+            error_text = "Не вдалося отримати фото. Спробуй надіслати його ще раз."
+        else:
+            error_text = None
+
+        if error_text:
+            api_call(
+                token,
+                "sendMessage",
+                {"chat_id": chat_id, "text": error_text, "reply_markup": MAIN_KEYBOARD},
+            )
+            return
+
+        api_call(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Фото отримано. Підбираю кольори й готую орнамент.",
+                "reply_markup": MAIN_KEYBOARD,
+            },
+        )
         api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "upload_photo"})
         time.sleep(2)
         api_call(
@@ -232,13 +436,28 @@ def handle_update(token: str, update: dict) -> None:
             "sendPhoto",
             {
                 "chat_id": chat_id,
-                "caption": "Для цього фото створено новий візерунок ✳\n\nЦе демоорнамент у стилі вишивки. Саме фото не аналізується.",
+                "caption": "Ось твій новий орнамент.",
+                "reply_markup": MAIN_KEYBOARD,
             },
-            photo=make_ornament_png(),
+            photo=make_ornament_png(photo_colors),
+        )
+        CHATS_WITH_ORNAMENT.add(chat_id)
+        api_call(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"Передбачення для настрою: {random.choice(FORTUNES)}",
+                "reply_markup": MAIN_KEYBOARD,
+            },
         )
         return
 
-    api_call(token, "sendMessage", {"chat_id": chat_id, "text": "Надішли мені фото качана як зображення — і я покажу орнамент ✳"})
+    api_call(
+        token,
+        "sendMessage",
+        {"chat_id": chat_id, "text": "Надішли фото качана або скористайся кнопками нижче.", "reply_markup": MAIN_KEYBOARD},
+    )
 
 
 def main() -> None:

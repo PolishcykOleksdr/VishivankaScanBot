@@ -13,7 +13,7 @@ import urllib.request
 import zlib
 from urllib.parse import quote
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
 
 API_ROOT = "https://api.telegram.org/bot{}"
@@ -22,21 +22,20 @@ HELP_TEXT = (
     "Привіт! Надішли фото качана, і я створю орнамент."
 )
 HOW_IT_WORKS_TEXT = (
-    "Візерунок складається випадково, а його палітра підбирається за кольорами фото.\n\n"
+    "Візерунок будується в симетричній сітці, натхненній рядами зерен качана.\n"
+    "Бот випадково обирає жовту або коричневу палітру.\n\n"
     "Після орнаменту я покажу коротке передбачення для настрою."
 )
 BUTTON_NEW_PHOTO = "📷 Нове фото"
-BUTTON_PREDICTION = "🔮 Передбачення"
 BUTTON_HELP = "ℹ️ Як це працює"
 MAIN_KEYBOARD = {
     "keyboard": [
-        [{"text": BUTTON_NEW_PHOTO}, {"text": BUTTON_PREDICTION}],
+        [{"text": BUTTON_NEW_PHOTO}],
         [{"text": BUTTON_HELP}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
 }
-CHATS_WITH_ORNAMENT = set()
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_IMAGE_PIXELS = 30_000_000
 SUPPORTED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
@@ -48,14 +47,22 @@ FORTUNES = (
     "Твоя цікавість приведе до цікавої ідеї.",
     "Попереду день, який запам’ятається чимось хорошим.",
 )
-COLOR_SCHEMES = [
-    {"background": (247, 242, 230), "green": (48, 77, 57), "red": (165, 65, 52), "gold": (198, 151, 58), "blue": (66, 105, 119)},
-    {"background": (244, 237, 222), "green": (43, 85, 62), "red": (178, 76, 49), "gold": (210, 166, 73), "blue": (75, 102, 128)},
-    {"background": (239, 239, 224), "green": (53, 82, 67), "red": (148, 56, 56), "gold": (190, 151, 71), "blue": (81, 119, 119)},
-    {"background": (248, 237, 228), "green": (52, 78, 57), "red": (172, 65, 61), "gold": (205, 151, 57), "blue": (92, 102, 139)},
-]
-THREAD_LIGHT = (255, 255, 255)
-THREAD_SHADOW = (34, 35, 28)
+MAIZE_PALETTES = (
+    {
+        "background": (255, 248, 202),
+        "green": (255, 233, 145),
+        "red": (255, 218, 87),
+        "gold": (244, 188, 43),
+        "blue": (213, 151, 20),
+    },
+    {
+        "background": (235, 211, 177),
+        "green": (204, 165, 120),
+        "red": (171, 122, 79),
+        "gold": (128, 81, 47),
+        "blue": (83, 50, 31),
+    },
+)
 
 
 def load_env_file() -> None:
@@ -122,65 +129,23 @@ def download_photo(token: str, message: dict) -> bytes:
     return image_data
 
 
-def extract_photo_colors(image_data: bytes) -> list[tuple[int, int, int]]:
+def validate_photo(image_data: bytes) -> None:
     try:
         with Image.open(io.BytesIO(image_data)) as source:
             if source.format not in SUPPORTED_IMAGE_FORMATS:
                 raise UnsupportedImageError
             if source.width * source.height > MAX_IMAGE_PIXELS:
                 raise PhotoTooLargeError
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            width, height = image.size
-            left, top = int(width * 0.12), int(height * 0.12)
-            right, bottom = max(left + 1, int(width * 0.88)), max(top + 1, int(height * 0.88))
-            crop = image.crop((left, top, right, bottom))
-            crop.thumbnail((64, 64))
-            quantized = crop.quantize(colors=8, method=Image.Quantize.MEDIANCUT)
-            counts = quantized.getcolors(maxcolors=64 * 64) or []
-            color_table = quantized.getpalette() or []
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as error:
+            source.verify()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError, SyntaxError, EOFError) as error:
         raise UnsupportedImageError from error
 
-    colors: list[tuple[int, int, int]] = []
-    for _, index in sorted(counts, reverse=True):
-        start = index * 3
-        if start + 2 >= len(color_table):
-            continue
-        color = tuple(color_table[start : start + 3])
-        brightness = sum(color) / 3
-        if brightness > 238 or color in colors:
-            continue
-        colors.append(color)
-        if len(colors) == 4:
-            break
-
-    if not colors:
-        colors = [(145, 85, 58)]
-    original_colors = colors[:]
-    shade_factors = (0.58, 0.76, 1.18, 1.38)
-    factor_index = 0
-    while len(colors) < 4:
-        base = original_colors[(len(colors) - len(original_colors)) % len(original_colors)]
-        factor = shade_factors[factor_index % len(shade_factors)]
-        factor_index += 1
-        if factor < 1:
-            variant = tuple(round(channel * factor) for channel in base)
-        else:
-            amount = (factor - 1) / 0.5
-            variant = tuple(round(channel + (255 - channel) * amount) for channel in base)
-        if variant not in colors:
-            colors.append(variant)
-        elif factor_index > 12:
-            colors.append((48 + factor_index * 11 % 150, 70 + factor_index * 17 % 140, 60 + factor_index * 23 % 160))
-    return colors
-
-
-def make_ornament_png(photo_colors: list[tuple[int, int, int]]) -> bytes:
-    """Draw a random symmetric, stitch-like ornament as PNG using stdlib only."""
+def make_ornament_png() -> bytes:
+    """Draw a random symmetric ornament in a yellow or brown palette."""
     rng = random.SystemRandom()
-    palette = dict(rng.choice(COLOR_SCHEMES))
-    for name, color in zip(("green", "red", "gold", "blue"), photo_colors):
-        palette[name] = color
+    palette = rng.choice(MAIZE_PALETTES)
+    thread_highlight = palette["background"]
+    thread_shadow = palette["blue"]
     width = height = 600
     pixels = bytearray(bytes(palette["background"]) * (width * height))
 
@@ -294,8 +259,8 @@ def make_ornament_png(photo_colors: list[tuple[int, int, int]]) -> bytes:
             px, py = left + x * cell, top + y * cell
             rect(px + 2, py + 2, cell - 4, cell - 4, color)
             # Tiny highlights and shadows make each tile read like a stitch.
-            rect(px + 3, py + 3, cell - 6, 2, THREAD_LIGHT)
-            rect(px + 3, py + cell - 5, cell - 6, 2, THREAD_SHADOW)
+            rect(px + 3, py + 3, cell - 6, 2, thread_highlight)
+            rect(px + 3, py + cell - 5, cell - 6, 2, thread_shadow)
 
     scanlines = b"".join(b"\x00" + pixels[y * width * 3 : (y + 1) * width * 3] for y in range(height))
     return (
@@ -363,18 +328,6 @@ def handle_update(token: str, update: dict) -> None:
         )
         return
 
-    if text == BUTTON_PREDICTION:
-        if chat_id not in CHATS_WITH_ORNAMENT:
-            prediction_text = "Спочатку надішли фото, щоб отримати орнамент і передбачення."
-        else:
-            prediction_text = f"Передбачення для настрою: {random.choice(FORTUNES)}"
-        api_call(
-            token,
-            "sendMessage",
-            {"chat_id": chat_id, "text": prediction_text, "reply_markup": MAIN_KEYBOARD},
-        )
-        return
-
     if text == BUTTON_NEW_PHOTO:
         api_call(
             token,
@@ -402,7 +355,7 @@ def handle_update(token: str, update: dict) -> None:
     if message.get("photo") or message.get("document"):
         try:
             image_data = download_photo(token, message)
-            photo_colors = extract_photo_colors(image_data)
+            validate_photo(image_data)
         except PhotoTooLargeError:
             error_text = "Фото завелике. Надішли зображення розміром до 15 МБ."
         except UnsupportedImageError:
@@ -425,7 +378,7 @@ def handle_update(token: str, update: dict) -> None:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "Фото отримано. Підбираю кольори й готую орнамент.",
+                "text": "Фото отримано. Готую орнамент.",
                 "reply_markup": MAIN_KEYBOARD,
             },
         )
@@ -439,9 +392,8 @@ def handle_update(token: str, update: dict) -> None:
                 "caption": "Ось твій новий орнамент.",
                 "reply_markup": MAIN_KEYBOARD,
             },
-            photo=make_ornament_png(photo_colors),
+            photo=make_ornament_png(),
         )
-        CHATS_WITH_ORNAMENT.add(chat_id)
         api_call(
             token,
             "sendMessage",

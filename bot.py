@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import io
+import hmac
+import logging
 import os
 import random
 import struct
@@ -13,11 +15,14 @@ import urllib.request
 import zlib
 from urllib.parse import quote
 
+from flask import Flask, jsonify, request
 from PIL import Image, UnidentifiedImageError
 
 
 API_ROOT = "https://api.telegram.org/bot{}"
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+WEBHOOK_PATH = "/telegram-webhook"
+logger = logging.getLogger(__name__)
 HELP_TEXT = (
     "Привіт! Надішли фото качана, і я створю орнамент."
 )
@@ -419,6 +424,8 @@ def main() -> None:
         raise SystemExit(
             "Не задано TELEGRAM_BOT_TOKEN. Додай токен у файл .env за прикладом у README.md."
         )
+    # Telegram does not allow getUpdates while a webhook is configured.
+    api_call(token, "deleteWebhook", {"drop_pending_updates": False})
     print("Бот Код Зерна запущений. Зупинка: Ctrl+C")
     offset = None
     while True:
@@ -436,6 +443,74 @@ def main() -> None:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             print(f"Зв’язок із Telegram перервався: {error}. Повторюю за 3 секунди…")
             time.sleep(3)
+
+
+load_env_file()
+app = Flask(__name__)
+
+
+@app.get("/health")
+def health_check():
+    return jsonify(status="ok")
+
+
+@app.post(WEBHOOK_PATH)
+def telegram_webhook():
+    secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not secret or not hmac.compare_digest(supplied_secret, secret):
+        return jsonify(error="unauthorized"), 403
+
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        return jsonify(error="invalid update"), 400
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        logger.error("TELEGRAM_BOT_TOKEN is not configured")
+        return jsonify(error="bot is not configured"), 500
+    try:
+        handle_update(token, update)
+    except Exception as error:  # Keep Telegram's webhook response safe and retryable.
+        logger.error("Webhook update failed (%s)", type(error).__name__)
+        return jsonify(error="update failed"), 500
+    return jsonify(ok=True)
+
+
+def configure_render_webhook() -> None:
+    """Register Telegram's webhook when this app starts on Render."""
+    external_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not external_url:
+        return
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if not token or not secret:
+        raise RuntimeError(
+            "Set TELEGRAM_BOT_TOKEN and TELEGRAM_WEBHOOK_SECRET in Render environment variables."
+        )
+    if not (1 <= len(secret) <= 256) or not all(
+        char.isascii() and (char.isalnum() or char in "_-") for char in secret
+    ):
+        raise RuntimeError("TELEGRAM_WEBHOOK_SECRET must use 1–256 letters, digits, '_' or '-'.")
+
+    try:
+        api_call(
+            token,
+            "setWebhook",
+            {
+                "url": external_url + WEBHOOK_PATH,
+                "secret_token": secret,
+                "allowed_updates": ["message"],
+            },
+        )
+    except Exception:
+        # Avoid logging urllib's request URL, which contains the bot token.
+        raise RuntimeError("Could not register Telegram webhook; check the bot token and network settings.") from None
+    logger.info("Telegram webhook registered at %s", external_url + WEBHOOK_PATH)
+
+
+configure_render_webhook()
 
 
 if __name__ == "__main__":

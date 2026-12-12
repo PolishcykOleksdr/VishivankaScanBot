@@ -28,7 +28,7 @@ HELP_TEXT = (
 )
 HOW_IT_WORKS_TEXT = (
     "Візерунок будується в симетричній сітці, натхненній рядами зерен качана.\n"
-    "Для кожного орнаменту використовуються лише жовтий і коричневий кольори.\n\n"
+    "Квадрати візерунка перемішують жовтий і коричневий кольори на теплому тлі.\n\n"
     "Після орнаменту я покажу коротке передбачення для настрою."
 )
 BUTTON_NEW_PHOTO = "📷 Нове фото"
@@ -52,13 +52,24 @@ FORTUNES = (
     "Твоя цікавість приведе до цікавої ідеї.",
     "Попереду день, який запам’ятається чимось хорошим.",
 )
-MAIZE_YELLOW = (244, 188, 43)
-MAIZE_BROWN = (83, 50, 31)
-MAIZE_PALETTE = {
-    "background": MAIZE_YELLOW,
-    "yellow": MAIZE_YELLOW,
-    "brown": MAIZE_BROWN,
-}
+MAIZE_SQUARE_YELLOW = (244, 188, 43)
+MAIZE_SQUARE_BROWN = (83, 50, 31)
+MAIZE_PALETTES = (
+    {
+        "background": (255, 248, 202),
+        "green": (255, 233, 145),
+        "red": (255, 218, 87),
+        "gold": (244, 188, 43),
+        "blue": (213, 151, 20),
+    },
+    {
+        "background": (235, 211, 177),
+        "green": (204, 165, 120),
+        "red": (171, 122, 79),
+        "gold": (128, 81, 47),
+        "blue": (83, 50, 31),
+    },
+)
 
 
 def load_env_file() -> None:
@@ -137,11 +148,9 @@ def validate_photo(image_data: bytes) -> None:
         raise UnsupportedImageError from error
 
 def make_ornament_png() -> bytes:
-    """Draw a random symmetric ornament using exactly yellow and brown."""
+    """Draw a random ornament with yellow and brown squares on its warm background."""
     rng = random.SystemRandom()
-    palette = MAIZE_PALETTE
-    thread_highlight = palette["yellow"]
-    thread_shadow = palette["brown"]
+    palette = rng.choice(MAIZE_PALETTES)
     width = height = 600
     pixels = bytearray(bytes(palette["background"]) * (width * height))
 
@@ -156,7 +165,7 @@ def make_ornament_png() -> bytes:
             pixels[start : start + len(row)] = row
 
     # Woven border and small corner details.
-    border_color = palette["brown"]
+    border_color = palette["green"]
     rect(30, 30, width - 60, 5, border_color)
     rect(30, height - 35, width - 60, 5, border_color)
     rect(30, 30, 5, height - 60, border_color)
@@ -250,13 +259,10 @@ def make_ornament_png() -> bytes:
         put(x, y, "brown")
 
     for (half_x, y), color_name in grid.items():
-        color = palette[color_name]
+        color = MAIZE_SQUARE_YELLOW if color_name == "yellow" else MAIZE_SQUARE_BROWN
         for x in {half_x, cols - 1 - half_x}:
             px, py = left + x * cell, top + y * cell
             rect(px + 2, py + 2, cell - 4, cell - 4, color)
-            # Tiny highlights and shadows make each tile read like a stitch.
-            rect(px + 3, py + 3, cell - 6, 2, thread_highlight)
-            rect(px + 3, py + cell - 5, cell - 6, 2, thread_shadow)
 
     scanlines = b"".join(b"\x00" + pixels[y * width * 3 : (y + 1) * width * 3] for y in range(height))
     return (

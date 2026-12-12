@@ -28,7 +28,7 @@ HELP_TEXT = (
 )
 HOW_IT_WORKS_TEXT = (
     "Візерунок будується в симетричній сітці, натхненній рядами зерен качана.\n"
-    "Бот випадково обирає жовту або коричневу палітру.\n\n"
+    "Для кожного орнаменту використовуються лише жовтий і коричневий кольори.\n\n"
     "Після орнаменту я покажу коротке передбачення для настрою."
 )
 BUTTON_NEW_PHOTO = "📷 Нове фото"
@@ -52,22 +52,13 @@ FORTUNES = (
     "Твоя цікавість приведе до цікавої ідеї.",
     "Попереду день, який запам’ятається чимось хорошим.",
 )
-MAIZE_PALETTES = (
-    {
-        "background": (255, 248, 202),
-        "green": (255, 233, 145),
-        "red": (255, 218, 87),
-        "gold": (244, 188, 43),
-        "blue": (213, 151, 20),
-    },
-    {
-        "background": (235, 211, 177),
-        "green": (204, 165, 120),
-        "red": (171, 122, 79),
-        "gold": (128, 81, 47),
-        "blue": (83, 50, 31),
-    },
-)
+MAIZE_YELLOW = (244, 188, 43)
+MAIZE_BROWN = (83, 50, 31)
+MAIZE_PALETTE = {
+    "background": MAIZE_YELLOW,
+    "yellow": MAIZE_YELLOW,
+    "brown": MAIZE_BROWN,
+}
 
 
 def load_env_file() -> None:
@@ -146,11 +137,11 @@ def validate_photo(image_data: bytes) -> None:
         raise UnsupportedImageError from error
 
 def make_ornament_png() -> bytes:
-    """Draw a random symmetric ornament in a yellow or brown palette."""
+    """Draw a random symmetric ornament using exactly yellow and brown."""
     rng = random.SystemRandom()
-    palette = rng.choice(MAIZE_PALETTES)
-    thread_highlight = palette["background"]
-    thread_shadow = palette["blue"]
+    palette = MAIZE_PALETTE
+    thread_highlight = palette["yellow"]
+    thread_shadow = palette["brown"]
     width = height = 600
     pixels = bytearray(bytes(palette["background"]) * (width * height))
 
@@ -165,7 +156,7 @@ def make_ornament_png() -> bytes:
             pixels[start : start + len(row)] = row
 
     # Woven border and small corner details.
-    border_color = palette["green"]
+    border_color = palette["brown"]
     rect(30, 30, width - 60, 5, border_color)
     rect(30, height - 35, width - 60, 5, border_color)
     rect(30, 30, 5, height - 60, border_color)
@@ -185,11 +176,11 @@ def make_ornament_png() -> bytes:
         for dy in range(-flower_radius, flower_radius + 1):
             span = flower_radius - abs(dy)
             for dx in range(-span, span + 1):
-                put(cols // 2 + dx, cy + dy, rng.choice(("red", "gold", "blue")))
-        put(cols // 2, cy, rng.choice(("green", "red", "gold")))
+                put(cols // 2 + dx, cy + dy, rng.choice(("brown", "yellow", "brown")))
+        put(cols // 2, cy, rng.choice(("yellow", "brown", "yellow")))
         for side in (-1, 1):
             for distance in range(1, 4):
-                put(cols // 2 + side * (4 + distance), cy, "blue")
+                put(cols // 2 + side * (4 + distance), cy, "brown")
 
     # Pick a new central composition for each photo.
     center = cols // 2
@@ -198,50 +189,50 @@ def make_ornament_png() -> bytes:
         tree_top = rng.randint(6, 8)
         tree_bottom = rng.randint(15, 18)
         for y in range(tree_top, tree_bottom):
-            put(center, y, rng.choice(("green", "green", "gold")))
+            put(center, y, rng.choice(("yellow", "yellow", "yellow")))
             if y >= 12:
-                put(center - 1, y, rng.choice(("gold", "green")))
+                put(center - 1, y, rng.choice(("yellow", "yellow")))
         branch_levels = (tree_top + 2, tree_top + 4, tree_top + 6, tree_top + 8)
         branch_spreads = sorted((2, rng.randint(3, 5), rng.randint(6, 8), rng.randint(8, 9)))
         for branch_y, spread in zip(branch_levels, branch_spreads):
             for offset in range(spread + 1):
-                branch_color = rng.choice(("green", "green", "red", "blue"))
+                branch_color = rng.choice(("yellow", "yellow", "brown", "brown"))
                 put(center - offset, branch_y - offset // 2, branch_color)
                 put(center + offset, branch_y - offset // 2, branch_color)
                 if offset % 2 == 0:
-                    put(center - offset, branch_y - offset // 2 - 1, "gold")
-                    put(center + offset, branch_y - offset // 2 - 1, "gold")
+                    put(center - offset, branch_y - offset // 2 - 1, "yellow")
+                    put(center + offset, branch_y - offset // 2 - 1, "yellow")
         for y in range(tree_top, tree_bottom, rng.choice((2, 3))):
-            put(center, y, rng.choice(("red", "gold", "blue")))
+            put(center, y, rng.choice(("brown", "yellow", "brown")))
     elif motif == "diamond":
         peak = rng.randint(9, 11)
         radius = rng.randint(5, 7)
         for y in range(peak - radius, peak + radius + 1):
             span = radius - abs(peak - y)
             for offset in range(span + 1):
-                color = "red" if (offset + y) % 3 == 0 else rng.choice(("green", "gold", "blue"))
+                color = "brown" if (offset + y) % 3 == 0 else rng.choice(("yellow", "yellow", "brown"))
                 put(center - offset, y, color)
                 put(center + offset, y, color)
         for y in range(6, 18, 3):
-            put(center, y, "gold")
+            put(center, y, "yellow")
     elif motif == "cross":
         arm_row = rng.randint(9, 12)
         arm_width = rng.randint(4, 7)
         for y in range(5, 18):
-            put(center, y, rng.choice(("green", "gold", "green")))
+            put(center, y, rng.choice(("yellow", "yellow", "yellow")))
         for offset in range(-arm_width, arm_width + 1):
-            put(center + offset, arm_row, "red" if offset % 2 else "gold")
+            put(center + offset, arm_row, "brown" if offset % 2 else "yellow")
             if abs(offset) > 2:
-                put(center + offset, arm_row - 1, "green")
+                put(center + offset, arm_row - 1, "yellow")
         for y in (arm_row - 3, arm_row + 3):
-            put(center, y, "blue")
+            put(center, y, "brown")
     else:
         for y in range(6, 18, 2):
             direction = 1 if (y // 3) % 2 else -1
             for x in range(1, center + 1):
                 offset = (x * direction) % 5
                 if offset < 3:
-                    zigzag_color = rng.choice(("green", "red", "gold", "blue"))
+                    zigzag_color = rng.choice(("yellow", "brown", "yellow", "brown"))
                     put(center - x, y + offset - 1, zigzag_color)
                     put(center + x, y + offset - 1, zigzag_color)
 
@@ -249,14 +240,14 @@ def make_ornament_png() -> bytes:
     for y in range(5, 18):
         for x in range(1, center - 4):
             if rng.random() < 0.13:
-                put(x, y, rng.choice(("green", "red", "gold", "blue")))
+                put(x, y, rng.choice(("yellow", "brown", "yellow", "brown")))
 
     # A small stitched wave joins the motifs.
     wave_row = rng.randint(5, 7)
     wave_height = rng.choice((1, 2))
     for x in range(cols // 2 + 1):
         y = wave_row + round(wave_height * (1 if x % 4 < 2 else -1))
-        put(x, y, "blue")
+        put(x, y, "brown")
 
     for (half_x, y), color_name in grid.items():
         color = palette[color_name]

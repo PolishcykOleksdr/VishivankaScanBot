@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import io
+import hashlib
+import html
 import hmac
 import logging
 import os
@@ -23,6 +25,11 @@ API_ROOT = "https://api.telegram.org/bot{}"
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 WEBHOOK_PATH = "/telegram-webhook"
 logger = logging.getLogger(__name__)
+RANDOMART_WIDTH = 17
+RANDOMART_HEIGHT = 9
+RANDOMART_CHARS = " .o+=*BOX@%&#/^SE"
+GENERATION_TEXT = "Генерую генетичний код вашої кукурудзи"
+DECODING_TEXT = "Декодую генетичний код вашої кукурудзи"
 HELP_TEXT = (
     "Привіт! Надішли фото качана, і я створю орнамент."
 )
@@ -105,6 +112,58 @@ class PhotoTooLargeError(PhotoInputError):
 
 class UnsupportedImageError(PhotoInputError):
     pass
+
+
+class TelegramAPIError(RuntimeError):
+    """Telegram rejected an API call; stores only safe response details."""
+
+    def __init__(self, method: str, status_code: int | None, description: str):
+        super().__init__(description)
+        self.method = method
+        self.status_code = status_code
+        self.description = description
+
+
+def log_api_error(context: str, error: Exception, level: int = logging.ERROR) -> None:
+    if isinstance(error, TelegramAPIError):
+        logger.log(
+            level,
+            "%s: Telegram %s failed (HTTP %s): %s",
+            context,
+            error.method,
+            error.status_code or "unknown",
+            error.description,
+        )
+    else:
+        logger.log(level, "%s (%s)", context, type(error).__name__)
+
+
+def generate_randomart() -> str:
+    """Create OpenSSH-style randomart using the Drunken Bishop walk."""
+    data = f"{time.time_ns()}".encode("utf-8") + os.urandom(16)
+    digest = hashlib.sha256(data).digest()
+    field = [[0 for _ in range(RANDOMART_WIDTH)] for _ in range(RANDOMART_HEIGHT)]
+    x, y = RANDOMART_WIDTH // 2, RANDOMART_HEIGHT // 2
+
+    for byte in digest:
+        for _ in range(4):
+            dx = 1 if byte & 0x01 else -1
+            dy = 1 if byte & 0x02 else -1
+            x = max(0, min(RANDOMART_WIDTH - 1, x + dx))
+            y = max(0, min(RANDOMART_HEIGHT - 1, y + dy))
+            if field[y][x] < 14:
+                field[y][x] += 1
+            byte >>= 2
+
+    field[RANDOMART_HEIGHT // 2][RANDOMART_WIDTH // 2] = 15
+    field[y][x] = 16
+
+    border = f"+{'-' * RANDOMART_WIDTH}+"
+    lines = [border]
+    for row in field:
+        lines.append(f"|{''.join(RANDOMART_CHARS[value] for value in row)}|")
+    lines.append(border)
+    return "\n".join(lines)
 
 
 def download_photo(token: str, message: dict) -> bytes:
@@ -300,10 +359,26 @@ def api_call(token: str, method: str, data: dict | None = None, photo: bytes | N
             data=b"".join(fields),
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         )
-    with urllib.request.urlopen(request, timeout=40) as response:
-        result = json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        try:
+            error_payload = json.loads(error.read().decode("utf-8"))
+            description = str(error_payload.get("description", "Telegram API request failed"))
+        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+            description = "Telegram API request failed"
+        description = description.replace(token, "[redacted]")
+        raise TelegramAPIError(method, error.code, description) from None
     if not result.get("ok"):
-        raise RuntimeError(result.get("description", "Telegram API request failed"))
+        description = str(result.get("description", "Telegram API request failed")).replace(
+            token, "[redacted]"
+        )
+        raise TelegramAPIError(
+            method,
+            result.get("error_code"),
+            description,
+        )
     return result["result"]
 
 
@@ -362,6 +437,9 @@ def handle_update(token: str, update: dict) -> None:
             error_text = "Фото завелике. Надішли зображення розміром до 15 МБ."
         except UnsupportedImageError:
             error_text = "Не вдалося прочитати це зображення. Надішли фото у форматі JPG, PNG або WEBP."
+        except TelegramAPIError as error:
+            log_api_error("Could not retrieve the uploaded photo", error, logging.WARNING)
+            error_text = "Не вдалося отримати фото. Спробуй надіслати його ще раз."
         except (urllib.error.URLError, TimeoutError, RuntimeError):
             error_text = "Не вдалося отримати фото. Спробуй надіслати його ще раз."
         else:
@@ -380,11 +458,10 @@ def handle_update(token: str, update: dict) -> None:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "Генерую генетичний код вашої кукурудзи",
+                "text": GENERATION_TEXT,
             },
         )
         status_message_id = status_message["message_id"]
-        progress_text = "Генерую генетичний код вашої кукурудзи"
         for dots in range(1, 4):
             time.sleep(1)
             try:
@@ -394,12 +471,27 @@ def handle_update(token: str, update: dict) -> None:
                     {
                         "chat_id": chat_id,
                         "message_id": status_message_id,
-                        "text": progress_text + "." * dots,
+                        "text": DECODING_TEXT + "." * dots,
                     },
                 )
             except Exception as error:
                 # A failed animation edit must not abort generation or trigger Telegram retries.
-                logger.warning("Could not update generation status (%s)", type(error).__name__)
+                log_api_error("Could not update generation status", error, logging.WARNING)
+
+        randomart = html.escape(generate_randomart())
+        try:
+            api_call(
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": status_message_id,
+                    "text": f"{DECODING_TEXT}...\n<pre>{randomart}</pre>",
+                    "parse_mode": "HTML",
+                },
+            )
+        except Exception as error:
+            log_api_error("Could not display generated randomart", error, logging.WARNING)
 
         fortune = random.choice(FORTUNES)
         try:
@@ -413,7 +505,7 @@ def handle_update(token: str, update: dict) -> None:
                 photo=make_ornament_png(),
             )
         except Exception as error:
-            logger.error("Could not deliver generated ornament (%s)", type(error).__name__)
+            log_api_error("Could not deliver generated ornament", error)
             try:
                 api_call(
                     token,
@@ -425,17 +517,8 @@ def handle_update(token: str, update: dict) -> None:
                     },
                 )
             except Exception as status_error:
-                logger.warning("Could not update failed generation status (%s)", type(status_error).__name__)
+                log_api_error("Could not update failed generation status", status_error, logging.WARNING)
             return
-        try:
-            api_call(
-                token,
-                "deleteMessage",
-                {"chat_id": chat_id, "message_id": status_message_id},
-            )
-        except Exception as error:
-            # The result was delivered; a cleanup failure should not trigger a duplicate webhook retry.
-            logger.warning("Could not remove generation status (%s)", type(error).__name__)
         return
 
     api_call(
@@ -499,9 +582,13 @@ def telegram_webhook():
         return jsonify(error="bot is not configured"), 500
     try:
         handle_update(token, update)
-    except Exception as error:  # Keep Telegram's webhook response safe and retryable.
-        logger.error("Webhook update failed (%s)", type(error).__name__)
-        return jsonify(error="update failed"), 500
+    except TelegramAPIError as error:
+        log_api_error(f"Webhook update {update.get('update_id', 'unknown')}", error)
+        # Acknowledge the update so Telegram does not replay a partially processed message.
+        return jsonify(ok=True)
+    except Exception as error:
+        log_api_error(f"Webhook update {update.get('update_id', 'unknown')} failed", error)
+        return jsonify(ok=True)
     return jsonify(ok=True)
 
 

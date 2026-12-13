@@ -381,35 +381,52 @@ def handle_update(token: str, update: dict) -> None:
             {
                 "chat_id": chat_id,
                 "text": "Генерую генетичний код вашої кукурудзи",
-                "reply_markup": MAIN_KEYBOARD,
             },
         )
-        api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "upload_photo"})
         status_message_id = status_message["message_id"]
         progress_text = "Генерую генетичний код вашої кукурудзи"
         for dots in range(1, 4):
             time.sleep(1)
-            api_call(
-                token,
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": status_message_id,
-                    "text": progress_text + "." * dots,
-                },
-            )
+            try:
+                api_call(
+                    token,
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": status_message_id,
+                        "text": progress_text + "." * dots,
+                    },
+                )
+            except Exception as error:
+                # A failed animation edit must not abort generation or trigger Telegram retries.
+                logger.warning("Could not update generation status (%s)", type(error).__name__)
 
         fortune = random.choice(FORTUNES)
-        api_call(
-            token,
-            "sendPhoto",
-            {
-                "chat_id": chat_id,
-                "caption": f"Ось твій новий орнамент.\n\n🔮 Передбачення для настрою: {fortune}",
-                "reply_markup": MAIN_KEYBOARD,
-            },
-            photo=make_ornament_png(),
-        )
+        try:
+            api_call(
+                token,
+                "sendPhoto",
+                {
+                    "chat_id": chat_id,
+                    "caption": f"Ось твій новий орнамент.\n\n🔮 Передбачення для настрою: {fortune}",
+                },
+                photo=make_ornament_png(),
+            )
+        except Exception as error:
+            logger.error("Could not deliver generated ornament (%s)", type(error).__name__)
+            try:
+                api_call(
+                    token,
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": status_message_id,
+                        "text": "Не вдалося надіслати орнамент. Спробуй надіслати фото ще раз.",
+                    },
+                )
+            except Exception as status_error:
+                logger.warning("Could not update failed generation status (%s)", type(status_error).__name__)
+            return
         try:
             api_call(
                 token,

@@ -459,7 +459,7 @@ def handle_update(token: str, update: dict) -> None:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": f"{DECODING_TEXT + '.' * 3}\n\n<pre>{randomart}</pre>",
+                "text": f"{DECODING_TEXT}\n\n<pre>{randomart}</pre>",
                 "parse_mode": "html"
             },
         )

@@ -459,7 +459,7 @@ def handle_update(token: str, update: dict) -> None:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": f"{DECODING_TEXT}...\n<pre>{randomart}</pre>",
+                "text": f"{DECODING_TEXT}...\n```\n{randomart}\n```",
             },
         )
         status_message_id = status_message["message_id"]
@@ -472,7 +472,7 @@ def handle_update(token: str, update: dict) -> None:
                     {
                         "chat_id": chat_id,
                         "message_id": status_message_id,
-                        "text": DECODING_TEXT + "." * dots,
+                        "text": f"{DECODING_TEXT + '.' * dots}...\n```\n{randomart}\n```",
                     },
                 )
             except Exception as error:

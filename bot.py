@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 RANDOMART_WIDTH = 17
 RANDOMART_HEIGHT = 9
 RANDOMART_CHARS = " .o+=*BOX@%&#/^SE"
-GENERATION_TEXT = "Генерую генетичний код вашої кукурудзи"
+GENERATION_TEXT = "Декодую генетичний код вашої кукурудзи"
 DECODING_TEXT = "Декодую генетичний код вашої кукурудзи"
 HELP_TEXT = (
     "Привіт! Надішли фото качана, і я створю орнамент."
@@ -453,12 +453,13 @@ def handle_update(token: str, update: dict) -> None:
             )
             return
 
+        randomart = generate_randomart()
         status_message = api_call(
             token,
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": GENERATION_TEXT,
+                "text": f"{DECODING_TEXT}...\n<pre>{randomart}</pre>",
             },
         )
         status_message_id = status_message["message_id"]
@@ -477,21 +478,6 @@ def handle_update(token: str, update: dict) -> None:
             except Exception as error:
                 # A failed animation edit must not abort generation or trigger Telegram retries.
                 log_api_error("Could not update generation status", error, logging.WARNING)
-
-        randomart = html.escape(generate_randomart())
-        try:
-            api_call(
-                token,
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": status_message_id,
-                    "text": f"{DECODING_TEXT}...\n<pre>{randomart}</pre>",
-                    "parse_mode": "HTML",
-                },
-            )
-        except Exception as error:
-            log_api_error("Could not display generated randomart", error, logging.WARNING)
 
         fortune = random.choice(FORTUNES)
         try:

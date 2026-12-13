@@ -459,7 +459,8 @@ def handle_update(token: str, update: dict) -> None:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": f"{DECODING_TEXT}...\n```\n{randomart}\n```",
+                "text": f"{DECODING_TEXT + '.' * 3}\n\n<pre>{randomart}</pre>",
+                "parse_mode": "html"
             },
         )
         status_message_id = status_message["message_id"]
@@ -472,7 +473,8 @@ def handle_update(token: str, update: dict) -> None:
                     {
                         "chat_id": chat_id,
                         "message_id": status_message_id,
-                        "text": f"{DECODING_TEXT + '.' * dots}...\n```\n{randomart}\n```",
+                        "text": f"{DECODING_TEXT + '.' * dots}\n\n<pre>{randomart}</pre>",
+                        "parse_mode": "html"
                     },
                 )
             except Exception as error:
@@ -480,6 +482,16 @@ def handle_update(token: str, update: dict) -> None:
                 log_api_error("Could not update generation status", error, logging.WARNING)
 
         fortune = random.choice(FORTUNES)
+        try:
+            api_call(
+                token,
+                "deleteMessage",
+                {"chat_id": chat_id, "message_id": status_message_id},
+            )
+        except Exception:
+            # Status cleanup is best-effort; continue with the result without notifying the user.
+            pass
+
         try:
             api_call(
                 token,

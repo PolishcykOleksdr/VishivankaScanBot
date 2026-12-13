@@ -375,36 +375,50 @@ def handle_update(token: str, update: dict) -> None:
             )
             return
 
-        api_call(
+        status_message = api_call(
             token,
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "Фото отримано. Готую орнамент.",
+                "text": "Генерую генетичний код вашої кукурудзи",
                 "reply_markup": MAIN_KEYBOARD,
             },
         )
         api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "upload_photo"})
-        time.sleep(2)
+        status_message_id = status_message["message_id"]
+        progress_text = "Генерую генетичний код вашої кукурудзи"
+        for dots in range(1, 4):
+            time.sleep(1)
+            api_call(
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": status_message_id,
+                    "text": progress_text + "." * dots,
+                },
+            )
+
+        fortune = random.choice(FORTUNES)
         api_call(
             token,
             "sendPhoto",
             {
                 "chat_id": chat_id,
-                "caption": "Ось твій новий орнамент.",
+                "caption": f"Ось твій новий орнамент.\n\n🔮 Передбачення для настрою: {fortune}",
                 "reply_markup": MAIN_KEYBOARD,
             },
             photo=make_ornament_png(),
         )
-        api_call(
-            token,
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": f"Передбачення для настрою: {random.choice(FORTUNES)}",
-                "reply_markup": MAIN_KEYBOARD,
-            },
-        )
+        try:
+            api_call(
+                token,
+                "deleteMessage",
+                {"chat_id": chat_id, "message_id": status_message_id},
+            )
+        except Exception as error:
+            # The result was delivered; a cleanup failure should not trigger a duplicate webhook retry.
+            logger.warning("Could not remove generation status (%s)", type(error).__name__)
         return
 
     api_call(
